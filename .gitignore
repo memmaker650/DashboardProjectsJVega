@@ -1,0 +1,6 @@
+config.env
+data/
+logs/
+run/
+__pycache__/
+*.pyc
