@@ -4,3 +4,4 @@ logs/
 run/
 __pycache__/
 *.pyc
+dist/

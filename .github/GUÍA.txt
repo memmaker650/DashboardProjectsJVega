@@ -1,0 +1,203 @@
+==============================================================================
+  GUÍA RÁPIDA: INTEGRACIÓN CONTINUA Y PUBLICAR VERSIONES
+==============================================================================
+
+Resumen en una línea:
+
+    Haz commit, crea un tag vX.Y.Z, súbelo, y GitHub genera el paquete y la
+    release solo. El dashboard la mostrará en la siguiente sincronización.
+
+Todos los comandos se ejecutan en la carpeta del proyecto:
+
+    cd ~/PycharmProjects/Dashboard/DashboardProjectsJVega
+
+
+------------------------------------------------------------------------------
+A. CONFIGURACIÓN INICIAL (solo una vez por proyecto)
+------------------------------------------------------------------------------
+
+1) Crear el repositorio en GitHub
+   - Ve a https://github.com/new
+   - Nombre: DashboardProjectsJVega (o el que quieras)
+   - NO marques "Add a README" ni ".gitignore" (ya los tienes en local).
+   - Pulsa "Create repository".
+
+2) Enlazar tu carpeta local con GitHub
+
+       git remote add origin https://github.com/TU-USUARIO/DashboardProjectsJVega.git
+
+   Comprueba que ha quedado bien:
+
+       git remote -v
+
+3) Subir el código
+
+       git add .
+       git commit -m "Primera versión"
+       git push -u origin main
+
+   (-u solo hace falta la primera vez; después basta con "git push").
+
+4) Comprobar que el CI funciona
+   - En GitHub, abre el repositorio > pestaña "Actions".
+   - Debe aparecer una ejecución "CI" con un check verde.
+   - Si sale una cruz roja, entra y mira qué paso ha fallado.
+
+5) (Solo si la release falla por permisos)
+   Settings > Actions > General > "Workflow permissions" >
+   marca "Read and write permissions" > Save.
+
+
+------------------------------------------------------------------------------
+B. TRABAJO DEL DÍA A DÍA
+------------------------------------------------------------------------------
+
+    git add .
+    git commit -m "Describe el cambio"
+    git push
+
+Cada push a main lanza el CI (ci.yml): comprueba que todo compila y genera
+el paquete de prueba. No publica nada.
+
+Para descargar ese paquete de prueba:
+    Actions > clic en la ejecución > abajo, en "Artifacts" > "paquete".
+    (Se guarda 14 días.)
+
+
+------------------------------------------------------------------------------
+C. PUBLICAR UNA VERSIÓN NUEVA
+------------------------------------------------------------------------------
+
+1) Asegúrate de tener todo commiteado y subido:
+
+       git status          (debe decir "nothing to commit")
+       git push
+
+2) Mira cuál fue la última versión:
+
+       git tag --sort=-v:refname | head -5
+
+3) Crea el tag de la nueva versión y súbelo:
+
+       git tag v1.2.0
+       git push origin v1.2.0
+
+4) Espera 1-2 minutos y comprueba:
+   - Pestaña Actions: ejecución "Release" en verde.
+   - Pestaña Releases (columna derecha de la página del repo): aparece
+     v1.2.0 con los ficheros .tar.gz, .zip y .sha256 adjuntos.
+   - En el dashboard: pulsa "Sincronizar ahora".
+
+Alternativa sin terminal:
+   Actions > "Release" (izquierda) > botón "Run workflow" > escribe la
+   versión (p. ej. v1.2.0) > Run. Si el tag no existe, se crea sobre el
+   último commit de main.
+
+
+------------------------------------------------------------------------------
+D. CÓMO ELEGIR EL NÚMERO DE VERSIÓN (vMAYOR.MENOR.PARCHE)
+------------------------------------------------------------------------------
+
+  v1.2.0 -> v1.2.1   PARCHE: arreglas un fallo, nada cambia para el usuario.
+  v1.2.0 -> v1.3.0   MENOR:  añades algo nuevo, lo anterior sigue igual.
+  v1.2.0 -> v2.0.0   MAYOR:  cambias algo que rompe cómo se usaba antes.
+
+  Versiones de prueba: añade un guion -> v1.3.0-beta.1, v1.3.0-rc.1
+  Se publican marcadas como "Pre-release".
+
+  Empieza por v0.1.0 mientras el proyecto aún está verde; pasa a v1.0.0
+  cuando lo consideres estable.
+
+  Pon SIEMPRE la "v" delante (v1.2.0). El workflow solo se lanza con tags
+  que empiezan por "v".
+
+
+------------------------------------------------------------------------------
+E. GENERAR EL PAQUETE EN LOCAL (sin GitHub)
+------------------------------------------------------------------------------
+
+    ./build.sh v1.2.0
+
+Deja en la carpeta dist/:
+    dashboard-projects-1.2.0.tar.gz
+    dashboard-projects-1.2.0.zip
+    dashboard-projects-1.2.0.sha256
+
+Sin argumento (./build.sh) la versión se calcula con git, por ejemplo
+"1.2.0-3-gabc1234" = 3 commits después de v1.2.0. Útil para pruebas.
+
+dist/ no se sube a Git (está en .gitignore).
+
+
+------------------------------------------------------------------------------
+F. ME HE EQUIVOCADO: ARREGLOS RÁPIDOS
+------------------------------------------------------------------------------
+
+He creado un tag pero aún NO lo he subido:
+
+    git tag -d v1.2.0
+
+He subido un tag equivocado y quiero quitarlo:
+   1. En GitHub: Releases > la release > Delete (icono de papelera).
+   2. Borra el tag en GitHub y en local:
+
+        git push origin --delete v1.2.0
+        git tag -d v1.2.0
+
+   Mejor que reutilizar el número, publica la siguiente (v1.2.1).
+
+La release ha fallado (cruz roja en Actions):
+   - Entra en la ejecución, mira el paso en rojo y corrige el problema.
+   - Haz commit y push del arreglo.
+   - Vuelve a lanzarla: Actions > Release > Run workflow > misma versión.
+     Si la release ya existía, se reemplazan los ficheros adjuntos.
+   - Error "Resource not accessible by integration" o 403: revisa el
+     punto A.5 (permisos de los workflows).
+
+"git push" me pide usuario y contraseña:
+   GitHub no acepta la contraseña de la cuenta. Usa un token personal como
+   contraseña (https://github.com/settings/tokens) o configura una clave SSH.
+
+"error: remote origin already exists":
+   Ya está enlazado. Para cambiar la URL:
+
+       git remote set-url origin https://github.com/TU-USUARIO/REPO.git
+
+
+------------------------------------------------------------------------------
+G. USAR ESTO EN OTRO PROYECTO
+------------------------------------------------------------------------------
+
+1) Copia al otro proyecto:
+       .github/workflows/ci.yml
+       .github/workflows/release.yml
+       build.sh
+       (y esta GUÍA.txt si quieres)
+
+2) Edita build.sh:
+   - NAME  = nombre del paquete (p. ej. "mi-app")
+   - FILES = qué ficheros/carpetas meter en el paquete
+   - La parte de "Comprobaciones": cámbiala por cómo se compila o se
+     prueba ese proyecto (tests, npm run build, mvn package, etc.).
+
+3) Si el proyecto no es Python, cambia en los dos .yml el paso
+   "actions/setup-python" por el de su lenguaje
+   (actions/setup-node, actions/setup-java...).
+
+4) Sigue los pasos de la sección A en ese proyecto.
+
+
+------------------------------------------------------------------------------
+H. DÓNDE ESTÁ CADA COSA
+------------------------------------------------------------------------------
+
+  .github/workflows/ci.yml       CI: se ejecuta en cada push a main y en PRs
+  .github/workflows/release.yml  Release: se ejecuta al subir un tag v*
+  build.sh                       Construye el paquete (lo usan los dos)
+  dist/                          Paquetes generados en local
+  README.txt                     Cómo funciona el dashboard
+
+  En GitHub:
+    pestaña Actions    -> ejecuciones de CI y Release (verde/rojo, logs)
+    pestaña Releases   -> versiones publicadas y sus ficheros
+    Settings > Actions -> permisos de los workflows

@@ -1,0 +1,58 @@
+# Genera el paquete versionado y lo publica como release de GitHub.
+#
+# Se lanza:
+#   - al subir un tag que empiece por "v":   git tag v1.2.0 && git push origin v1.2.0
+#   - a mano desde la pestaña Actions de GitHub (Run workflow), indicando la versión.
+#
+# Los tags con guion (v1.3.0-beta.1) se publican como pre-release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Versión a publicar (p. ej. v1.2.0). Se crea el tag si no existe."
+        required: true
+
+permissions:
+  contents: write   # necesario para crear la release y subir los ficheros
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Determinar versión
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          TAG="${INPUT_VERSION:-$GITHUB_REF_NAME}"
+          [[ "$TAG" == v* ]] || TAG="v$TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Versión: $TAG"
+
+      - name: Construir paquete
+        run: ./build.sh "${{ steps.version.outputs.tag }}"
+
+      - name: Publicar release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          FLAGS=(--title "$TAG" --generate-notes --target "$GITHUB_SHA")
+          [[ "$TAG" == *-* ]] && FLAGS+=(--prerelease)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* "${FLAGS[@]}"
+          fi

@@ -1,0 +1,30 @@
+# Integración continua: en cada push a main y en cada pull request comprueba
+# que el proyecto compila y genera el paquete (sin publicarlo). El paquete queda
+# disponible 14 días como artefacto descargable en la ejecución de Actions.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Construir paquete
+        run: ./build.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: paquete
+          path: dist/*
+          retention-days: 14

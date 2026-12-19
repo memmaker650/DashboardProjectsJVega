@@ -163,6 +163,9 @@ stop.sh
   - Envía SIGTERM y espera hasta 10 segundos; si no se detiene, SIGKILL.
   - Borra el fichero PID.
 
+build.sh
+  - Genera el paquete versionado en dist/ (ver sección 8).
+
 
 ------------------------------------------------------------------------------
 6. FICHEROS
@@ -179,6 +182,9 @@ stop.sh
   data/dashboard.db    Base de datos (se crea al arrancar)
   logs/server.log      Log del servidor
   run/server.pid       PID del servidor en marcha
+  build.sh             Genera el paquete versionado
+  dist/                Paquetes generados por build.sh (no se suben a Git)
+  .github/workflows/   Integración continua y releases (GitHub Actions)
 
 
 ------------------------------------------------------------------------------
@@ -207,3 +213,55 @@ Errores de certificados SSL
   usa los del sistema (/etc/ssl/cert.pem); si aun así falla, ejecuta
   "Install Certificates.command" en la carpeta de Python dentro de
   /Applications.
+
+
+------------------------------------------------------------------------------
+8. INTEGRACIÓN CONTINUA Y PAQUETES VERSIONADOS (GitHub Actions)
+------------------------------------------------------------------------------
+
+Guía paso a paso (configuración inicial, publicar versiones, arreglar
+errores): .github/GUÍA.txt
+
+Generar el paquete a mano (en local):
+
+    ./build.sh v1.2.0
+
+  Crea en dist/:
+    dashboard-projects-1.2.0.tar.gz
+    dashboard-projects-1.2.0.zip
+    dashboard-projects-1.2.0.sha256   (sumas de verificación)
+
+  Sin argumento, la versión sale de git (git describe), por ejemplo
+  1.2.0-3-gabc1234 si llevas 3 commits desde el tag v1.2.0.
+  Dentro del paquete va un fichero VERSION con la versión.
+
+Workflows (carpeta .github/workflows/). Funcionan cuando el repositorio
+está subido a GitHub; no hay que instalar nada.
+
+  ci.yml
+    En cada push a main y en cada pull request ejecuta build.sh.
+    Si algo no compila, la ejecución sale en rojo en la pestaña Actions.
+    El paquete generado se puede descargar desde esa ejecución (14 días).
+
+  release.yml
+    Publica una versión. Hay dos formas de lanzarlo:
+
+    a) Con un tag:
+         git tag v1.2.0
+         git push origin v1.2.0
+
+    b) A mano: en GitHub, pestaña Actions > Release > Run workflow,
+       escribiendo la versión (si el tag no existe, se crea).
+
+    Construye el paquete con build.sh y crea la release v1.2.0 con los
+    ficheros de dist/ adjuntos y unas notas generadas a partir de los
+    commits. Los tags con guion (v1.3.0-beta.1) se publican como
+    pre-release.
+
+Después de publicar, el dashboard muestra la nueva versión en las columnas
+"Último tag", "Última release" y "Último paquete" en la siguiente
+sincronización (o al pulsar "Sincronizar ahora").
+
+Para usar esto en otros proyectos: copia .github/workflows/ y build.sh y
+cambia en build.sh el nombre (NAME), la lista de ficheros (FILES) y, si hace
+falta, cómo se compila.
