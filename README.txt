@@ -92,6 +92,18 @@ Tabla de proyectos, una fila por repositorio:
                         (ghcr.io/container, npm, Maven, NuGet, RubyGems)
   - Último push     Fecha del último push.
 
+  Columnas de la compilación local (las rellena el demonio, sección 9):
+  - Compilación     🟢 si build.sh (y el .dmg, en los tags) terminó bien,
+                    🔴 si falló. Debajo, qué se compiló (rama @ commit o tag).
+                    Pasa el ratón por encima para ver el motivo del fallo.
+  - Tests           Tests pasados / totales y 🟢 si pasan todos o 🔴 si
+                    falla alguno (p. ej. "936/946 🔴"). Clic en el número
+                    para abrir el informe HTML de pytest. "—" = el proyecto
+                    no tiene tests.
+  - Fecha compilación  Fecha y hora en que terminó esa compilación.
+  Mientras el demonio compila un proyecto aparece "⏳ compilando…" y la
+  página se refresca sola cada 10 segundos hasta que acaba.
+
 Uso:
   - Haz clic en la cabecera de una columna para ordenar (otro clic invierte).
   - Buscador: filtra por nombre, descripción, lenguaje, tag o paquete.
@@ -179,14 +191,15 @@ build.sh
   github_sync.py       Consultas a la API de GitHub
   db.py                Esquema y acceso a SQLite
   static/index.html    La interfaz del dashboard
-  data/dashboard.db    Base de datos (se crea al arrancar)
+  data/dashboard.db    Base de datos: datos de GitHub y también el historial
+                       de compilaciones del demonio (tablas builds,
+                       daemon_repos y daemon_refs)
   logs/server.log      Log del servidor
   run/server.pid       PID del servidor en marcha
   build.sh             Genera el paquete versionado
   dist/                Paquetes generados por build.sh (no se suben a Git)
   .github/workflows/   Integración continua y releases (GitHub Actions)
   daemon/              Demonio de compilación local (ver sección 9)
-  data/builds.db       Historial de compilaciones del demonio
 
 
 ------------------------------------------------------------------------------
@@ -281,7 +294,6 @@ proyectos. No depende de GitHub: compila en local, en cuanto detecta:
        <proyecto>/dist/dev/<Proyecto>-<versión>.tar.gz/.zip/.sha256
        (la versión sale de git describe, p. ej. 1.2.0-3-gabc1234).
        Se conservan los 5 últimos.
-    -> si el proyecto tiene "tests" en config.json, los pasa.
 
   Un tag nuevo que empiece por "v" (p. ej. v1.2.0)
     -> ejecuta build.sh con esa versión:
@@ -289,7 +301,26 @@ proyectos. No depende de GitHub: compila en local, en cuanto detecta:
     -> en las apps Briefcase (BikeCompFollowUp, BolsaPy, OrbesApp,
        RuneQuest) genera además <proyecto>/dist/<App>-1.2.0.dmg
 
-Al terminar cada compilación sale una notificación de macOS (✅ / ❌).
+En todas las compilaciones (commit, tag o a mano) pasa además los tests
+con pytest y genera un informe HTML:
+    daemon/informes/<proyecto>/<proyecto>_<id>.html  (se guardan 30)
+El resultado (compilación 🟢/🔴, tests 45/50 🟢/🔴, fecha y hora) se guarda
+en data/dashboard.db y sale en las columnas Compilación, Tests y Fecha
+compilación del dashboard.
+
+  - Los tests corren en un entorno Python 3.11 propio de cada proyecto
+    (daemon/envs/<proyecto>), que el demonio crea solo con las dependencias
+    del requirements.txt del proyecto o, en las apps Briefcase, del
+    pyproject.toml (requires + test_requires + macOS). Solo se reconstruye
+    cuando cambian esas dependencias (la primera vez tarda un poco más).
+  - Busca los tests en la carpeta tests/ (o ficheros test_*.py) de la raíz
+    o de la carpeta de la app Briefcase. Si no hay, la columna Tests sale
+    como "—" (GeneticV2, PyiOS y el propio dashboard, de momento).
+  - Si la compilación va bien pero fallan tests, el estado queda como
+    "tests fallidos".
+
+Al terminar cada compilación sale una notificación de macOS (🟢 / 🔴) con
+el resultado de los tests.
 
 Solo vigila los repos de ~/PycharmProjects (y un nivel más abajo) que
 tengan build.sh. Si añades build.sh a un proyecto nuevo, lo detecta solo.
@@ -310,6 +341,10 @@ Comandos (en la carpeta daemon/):
                        con Briefcase (para los .dmg). Repetirlo lo reinstala.
     ./estado.sh        ¿Está en marcha? Proyectos vigilados y últimas
                        compilaciones (./estado.sh 30 para ver 30).
+    ./compilar.sh      Compila ya (paquete + tests + informe) el commit
+                       actual de todos los proyectos, sin esperar a un
+                       commit nuevo. ./compilar.sh BolsaPy RuneQuest para
+                       solo esos. Útil para rellenar el dashboard.
     ./desinstalar.sh   Lo para y quita el arranque automático. No borra
                        paquetes, historial ni logs.
 
@@ -325,30 +360,36 @@ reiniciar):
     intervalo_segundos           cada cuánto mira si hay cambios (15)
     patron_tags                  qué tags generan versión ("v*")
     paquetes_commit_a_conservar  paquetes de prueba en dist/dev (5)
-    logs_por_proyecto_a_conservar                                (30)
+    logs_por_proyecto_a_conservar  logs e informes de tests     (30)
+    python_tests                 Python de los entornos de tests ("python3.11")
     notificaciones               true / false
     excluir                      ["Proyecto", ...] para no vigilarlos
     repos_extra                  ["/ruta/a/otro/repo", ...] fuera de la
                                  carpeta de proyectos
     proyectos                    ajustes por proyecto:
-        "tests": "comando"       tests tras cada commit. {repo} = ruta del
-                                 proyecto (para usar su venv). Se ejecutan
-                                 sobre una copia del commit.
         "dmg": "carpeta"         carpeta con el pyproject.toml de Briefcase
-                                 ("." si está en la raíz).
+                                 ("." si está en la raíz). Ahí se buscan
+                                 también los tests.
+        "tests": false           no pasar los tests de ese proyecto
+        "tests_dir": "carpeta"   dónde ejecutar pytest, si no es la raíz
+                                 ni la carpeta "dmg"
+        "dependencias_extra": [] paquetes pip que añadir al entorno de tests
+        "sin_dependencias": []   paquetes que quitar (p. ej. uno que no
+                                 instala en este Mac)
 
-    Ejemplo, para pasar los tests de BikeCompFollowUp tras cada commit
-    (necesita un venv con sus dependencias en bikecompfollowapp/venv):
-        "BikeCompFollowUp": { "dmg": "bikecompfollowapp",
-                              "tests": "{repo}/bikecompfollowapp/venv/bin/python -m pytest -q",
-                              "tests_dir": "bikecompfollowapp" }
+    Ejemplo:
+        "BolsaPy": { "dmg": "bolsapy", "dependencias_extra": ["pytest-mock"] }
 
 Relación con GitHub: son independientes. Al subir un tag, GitHub genera
 la release (lo que muestra el dashboard) y el demonio genera la misma
-versión en tu Mac, en dist/. El historial local queda en data/builds.db.
+versión en tu Mac, en dist/. El historial local queda en
+data/dashboard.db (tabla builds).
 
 Problemas:
   - No sale ninguna notificación: Ajustes del Sistema > Notificaciones >
     "Script Editor" (o "osascript") > Permitir.
-  - Falla un .dmg: mira el log en daemon/logs/builds/<proyecto>/.
+  - Falla un .dmg o los tests no arrancan (🔴 con 0/0): mira el log en
+    daemon/logs/builds/<proyecto>/. Si no se instala una dependencia,
+    quítala con "sin_dependencias" o borra daemon/envs/<proyecto> para
+    que se vuelva a crear.
   - Tras mover la carpeta del dashboard: ejecuta otra vez ./instalar.sh.

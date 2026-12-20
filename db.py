@@ -167,7 +167,51 @@ def load_dashboard(path):
             repo = by_name.get(p["repo_full_name"])
             (repo["packages"] if repo is not None else orphan_packages).append(dict(p))
 
+        attach_local_builds(conn, repos)
         return repos, orphan_packages
+
+
+BUILD_COLUMNS = ("id", "repo", "kind", "ref", "sha", "status", "version", "build_ok", "finished_at",
+                 "tests_total", "tests_passed", "tests_failed", "tests_errors", "tests_skipped",
+                 "report_path", "message")
+
+
+def attach_local_builds(conn, repos):
+    """Añade a cada repo su última compilación local (la que hace el demonio de daemon/)."""
+    for r in repos:
+        r["local_build"] = None
+        r["local_building"] = False
+    has_builds = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='builds'").fetchone()
+    if not has_builds:
+        return
+    latest = {}
+    for b in conn.execute(f"""
+        SELECT lower(b.full_name) AS fn, {', '.join('b.' + c for c in BUILD_COLUMNS)}
+        FROM builds b
+        JOIN (SELECT lower(full_name) AS fn, MAX(id) AS id FROM builds
+              WHERE full_name IS NOT NULL AND status NOT IN ('pendiente', 'en curso')
+              GROUP BY lower(full_name)) last ON b.id = last.id"""):
+        build = dict(b)
+        build["has_report"] = bool(build.pop("report_path"))
+        latest[build.pop("fn")] = build
+    building = {row[0] for row in conn.execute(
+        "SELECT DISTINCT lower(full_name) FROM builds WHERE status IN ('pendiente', 'en curso')")}
+    for r in repos:
+        key = r["full_name"].lower()
+        r["local_build"] = latest.get(key)
+        r["local_building"] = key in building
+
+
+def report_path(path, build_id):
+    """Ruta del informe HTML de tests de una compilación, o None."""
+    with session(path) as conn:
+        has_builds = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='builds'").fetchone()
+        if not has_builds:
+            return None
+        row = conn.execute("SELECT report_path FROM builds WHERE id=?", (build_id,)).fetchone()
+        return row["report_path"] if row else None
 
 
 def last_sync_runs(path):

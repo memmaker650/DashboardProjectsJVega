@@ -11,9 +11,6 @@
   ],
   "repos_extra": [],
   "proyectos": {
-    "LaberintoPython": {
-      "tests": "{repo}/venv2/bin/python -m pytest -q -p no:cacheprovider"
-    },
     "BikeCompFollowUp": {
       "dmg": "bikecompfollowapp"
     },
@@ -26,5 +23,6 @@
     "RuneQuest": {
       "dmg": "."
     }
-  }
+  },
+  "python_tests": "python3.11"
 }

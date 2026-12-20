@@ -46,7 +46,10 @@ if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
 fi
 
 echo "=== $(date '+%Y-%m-%d %H:%M:%S') arranque ===" >> "$LOG_FILE"
-nohup "$PYTHON" -u "$DIR/server.py" >> "$LOG_FILE" 2>&1 &
+# En una sesión propia (setsid): así no se para al cerrar la terminal o el IDE desde
+# el que se lanzó. El exec mantiene el mismo PID, que es el que se guarda en run/server.pid.
+nohup "$PYTHON" -c 'import os, sys; os.setsid(); os.execv(sys.executable, [sys.executable, "-u", sys.argv[1]])' \
+  "$DIR/server.py" >> "$LOG_FILE" 2>&1 &
 PID=$!
 echo "$PID" > "$PID_FILE"
 

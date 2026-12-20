@@ -1,18 +1,29 @@
 """Demonio de compilación local.
 
-Vigila los repositorios Git de la carpeta de proyectos y:
-  * cuando una rama recibe un commit nuevo  -> ejecuta build.sh (paquete de prueba en
-    dist/dev/, se conservan los últimos N) y, si está configurado, los tests;
-  * cuando aparece un tag nuevo (v*)        -> ejecuta build.sh con la versión del tag
-    (dist/<Proyecto>-<versión>.*) y, en las apps Briefcase, genera también el .dmg.
+Vigila los repositorios Git de la carpeta de proyectos y, en cada compilación:
+  * ejecuta build.sh (paquete de código);
+  * pasa los tests con pytest y genera un informe HTML (pytest-html);
+  * en los tags de las apps Briefcase, genera también la app .dmg.
 
-Solo trabaja sobre repos que tengan build.sh. Lee Git sin modificarlo: el código se
-saca con "git archive" a una carpeta temporal. Guarda estado e historial en SQLite
-(data/builds.db) y avisa con notificaciones de macOS.
+Qué dispara una compilación:
+  * un commit nuevo en cualquier rama -> paquete de prueba en <proyecto>/dist/dev/
+    (se conservan los últimos N);
+  * un tag nuevo (v*)                 -> <proyecto>/dist/<Proyecto>-<versión>.*
+  * a mano: compilador.py --compilar [proyecto ...]  (o daemon/compilar.sh)
+
+Los tests se ejecutan en un entorno Python propio de cada proyecto (daemon/envs/),
+con las dependencias de su requirements.txt o de su pyproject.toml de Briefcase, que
+se reconstruye solo cuando esas dependencias cambian.
+
+Lee Git sin modificarlo: el código se saca con "git archive" a una carpeta temporal.
+Guarda estado e historial en la base de datos del dashboard (data/dashboard.db,
+tablas daemon_repos, daemon_refs y builds) y avisa con notificaciones de macOS.
 
 Configuración: daemon/config.json. Ver README.txt, sección 9.
 """
+import argparse
 import fnmatch
+import hashlib
 import json
 import logging
 import os
@@ -25,6 +36,8 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
+import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
@@ -32,9 +45,12 @@ from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
 CONFIG_PATH = Path(os.environ.get("COMPILADOR_CONFIG", BASE / "config.json"))
-DB_PATH = Path(os.environ.get("COMPILADOR_DB", BASE.parent / "data" / "builds.db"))
+DB_PATH = Path(os.environ.get("COMPILADOR_DB", BASE.parent / "data" / "dashboard.db"))
 LOG_DIR = Path(os.environ.get("COMPILADOR_LOGS", BASE / "logs"))
+REPORTS_DIR = Path(os.environ.get("COMPILADOR_INFORMES", BASE / "informes"))
+ENVS_DIR = Path(os.environ.get("COMPILADOR_ENVS", BASE / "envs"))
 BUILD_TIMEOUT = 45 * 60
+TESTS_TIMEOUT = 30 * 60
 
 log = logging.getLogger("compilador")
 _stop = threading.Event()
@@ -48,6 +64,7 @@ DEFAULTS = {
     "logs_por_proyecto_a_conservar": 30,
     "notificaciones": True,
     "briefcase": ".venv/bin/briefcase",
+    "python_tests": "python3.11",
     "excluir": [],
     "repos_extra": [],
     "proyectos": {},
@@ -68,29 +85,38 @@ def load_config():
 # ----------------------------------------------------------------------------- BD
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS repos (
-    repo TEXT PRIMARY KEY, path TEXT, first_seen TEXT
+CREATE TABLE IF NOT EXISTS daemon_repos (
+    repo TEXT PRIMARY KEY, path TEXT, full_name TEXT, first_seen TEXT
 );
-CREATE TABLE IF NOT EXISTS refs (
+CREATE TABLE IF NOT EXISTS daemon_refs (
     repo TEXT, ref TEXT, sha TEXT, PRIMARY KEY (repo, ref)
 );
 CREATE TABLE IF NOT EXISTS builds (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    repo        TEXT,
-    path        TEXT,
-    kind        TEXT,      -- commit | tag
-    ref         TEXT,      -- rama o tag
-    sha         TEXT,
-    status      TEXT,      -- pendiente | en curso | ok | error | tests fallidos
-    detected_at TEXT,
-    started_at  TEXT,
-    finished_at TEXT,
-    version     TEXT,
-    artifacts   TEXT,      -- JSON con las rutas generadas
-    log_path    TEXT,
-    message     TEXT
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo          TEXT,      -- nombre de la carpeta local
+    full_name     TEXT,      -- usuario/repo en GitHub (para cruzarlo en el dashboard)
+    path          TEXT,
+    kind          TEXT,      -- commit | tag | manual
+    ref           TEXT,      -- rama o tag
+    sha           TEXT,
+    status        TEXT,      -- pendiente | en curso | ok | tests fallidos | error
+    detected_at   TEXT,
+    started_at    TEXT,
+    finished_at   TEXT,
+    version       TEXT,
+    build_ok      INTEGER,   -- 1 compilación correcta, 0 fallida
+    tests_total   INTEGER,   -- NULL = el proyecto no tiene tests
+    tests_passed  INTEGER,
+    tests_failed  INTEGER,
+    tests_errors  INTEGER,
+    tests_skipped INTEGER,
+    report_path   TEXT,      -- informe HTML de pytest
+    artifacts     TEXT,      -- JSON con las rutas generadas
+    log_path      TEXT,
+    message       TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_builds_repo ON builds(repo, id);
+CREATE INDEX IF NOT EXISTS idx_builds_full_name ON builds(full_name, id);
 """
 
 
@@ -136,6 +162,16 @@ def current_refs(repo):
     return refs
 
 
+def github_full_name(repo):
+    """usuario/repo a partir del remoto origin (https o ssh), o None."""
+    try:
+        url = git(repo, "remote", "get-url", "origin").strip()
+    except Exception:  # noqa: BLE001
+        return None
+    m = re.search(r"github\.com[:/]+([^/]+/[^/]+?)(?:\.git)?/?$", url)
+    return m.group(1) if m else None
+
+
 def export_tree(repo, ref, dest):
     """Copia el contenido de un commit/tag a dest sin tocar el repositorio."""
     dest.mkdir(parents=True, exist_ok=True)
@@ -145,6 +181,17 @@ def export_tree(repo, ref, dest):
     archive.stdout.close()
     if archive.wait() != 0:
         raise RuntimeError(f"git archive {ref} falló")
+
+
+def compatible_build_sh(path):
+    """Solo se usan los build.sh que saben compilar un commit concreto (GIT_REF)
+    y dejar el resultado donde se les diga (OUT_DIR). Otros build.sh (p. ej. de
+    proyectos que se compilan con otras herramientas) se ignoran."""
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return False
+    return "GIT_REF" in text and "OUT_DIR" in text
 
 
 def discover(cfg):
@@ -163,17 +210,6 @@ def discover(cfg):
     return repos
 
 
-def compatible_build_sh(path):
-    """Solo se usan los build.sh que saben compilar un commit concreto (GIT_REF)
-    y dejar el resultado donde se les diga (OUT_DIR). Otros build.sh (p. ej. de
-    proyectos que se compilan con otras herramientas) se ignoran."""
-    try:
-        text = path.read_text(errors="replace")
-    except OSError:
-        return False
-    return "GIT_REF" in text and "OUT_DIR" in text
-
-
 # -------------------------------------------------------------------- detección
 
 def scan(cfg):
@@ -187,11 +223,12 @@ def scan(cfg):
             except Exception as e:  # noqa: BLE001
                 log.warning("No se pudo leer %s: %s", name, e)
                 continue
-            known = {r["ref"]: r["sha"] for r in conn.execute("SELECT ref, sha FROM refs WHERE repo=?", (name,))}
-            is_new_repo = conn.execute("SELECT 1 FROM repos WHERE repo=?", (name,)).fetchone() is None
+            known = {r["ref"]: r["sha"] for r in conn.execute("SELECT ref, sha FROM daemon_refs WHERE repo=?", (name,))}
+            is_new_repo = conn.execute("SELECT 1 FROM daemon_repos WHERE repo=?", (name,)).fetchone() is None
             if is_new_repo:
                 # Primera vez que se ve: se toma la foto actual sin compilar nada.
-                conn.execute("INSERT INTO repos (repo, path, first_seen) VALUES (?, ?, ?)", (name, str(path), now()))
+                conn.execute("INSERT INTO daemon_repos (repo, path, full_name, first_seen) VALUES (?, ?, ?, ?)",
+                             (name, str(path), github_full_name(path), now()))
                 log.info("Nuevo proyecto vigilado: %s (%s), %d refs", name, path, len(refs))
             else:
                 for ref, sha in refs.items():
@@ -205,7 +242,7 @@ def scan(cfg):
                     elif ref.startswith("refs/heads/"):
                         branch = ref[len("refs/heads/"):]
                         already = conn.execute(
-                            "SELECT 1 FROM builds WHERE repo=? AND kind='commit' AND sha=?"
+                            "SELECT 1 FROM builds WHERE repo=? AND kind IN ('commit','manual') AND sha=?"
                             " AND status IN ('ok','tests fallidos','pendiente','en curso')", (name, sha)).fetchone()
                         if not already:
                             # Si la rama avanzó otra vez antes de compilar, solo vale el último commit.
@@ -213,8 +250,8 @@ def scan(cfg):
                                          (name, branch))
                             enqueue(conn, name, path, "commit", branch, sha)
                             found = True
-            conn.execute("DELETE FROM refs WHERE repo=?", (name,))
-            conn.executemany("INSERT INTO refs (repo, ref, sha) VALUES (?, ?, ?)",
+            conn.execute("DELETE FROM daemon_refs WHERE repo=?", (name,))
+            conn.executemany("INSERT INTO daemon_refs (repo, ref, sha) VALUES (?, ?, ?)",
                              [(name, r, s) for r, s in refs.items()])
     if found:
         _work.set()
@@ -222,18 +259,158 @@ def scan(cfg):
 
 def enqueue(conn, name, path, kind, ref, sha):
     conn.execute(
-        "INSERT INTO builds (repo, path, kind, ref, sha, status, detected_at) VALUES (?, ?, ?, ?, ?, 'pendiente', ?)",
-        (name, str(path), kind, ref, sha, now()))
-    log.info("Detectado %s en %s: %s (%s)", kind, name, ref, sha[:7])
+        "INSERT INTO builds (repo, full_name, path, kind, ref, sha, status, detected_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, 'pendiente', ?)",
+        (name, github_full_name(path), str(path), kind, ref, sha, now()))
+    log.info("Encolado %s en %s: %s (%s)", kind, name, ref, sha[:7])
+
+
+def enqueue_manual(names):
+    """Encola una compilación del commit actual (HEAD) de los proyectos indicados (o de todos)."""
+    cfg = load_config()
+    init_db()
+    repos = discover(cfg)
+    if names:
+        unknown = [n for n in names if n not in repos]
+        if unknown:
+            print("No vigilados (¿sin build.sh compatible o excluidos?):", ", ".join(unknown))
+        repos = {n: p for n, p in repos.items() if n in names}
+    with db() as conn:
+        for name, path in repos.items():
+            branch = git(path, "rev-parse", "--abbrev-ref", "HEAD").strip()
+            sha = git(path, "rev-parse", "HEAD").strip()
+            enqueue(conn, name, path, "manual", branch, sha)
+            print(f"Encolado {name} ({branch} @ {sha[:7]})")
+    print("El demonio las irá compilando una a una. Sigue el progreso con daemon/estado.sh")
+
+
+# ------------------------------------------------------------------------ tests
+
+def _read_requirements(path):
+    reqs = []
+    for line in path.read_text().splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line and not line.startswith("-"):
+            reqs.append(line)
+    return reqs
+
+
+def _briefcase_requirements(pyproject):
+    data = tomllib.loads(pyproject.read_text())
+    apps = data.get("tool", {}).get("briefcase", {}).get("app", {})
+    if not apps:
+        return None
+    app = next(iter(apps.values()))
+    return app.get("requires", []) + app.get("test_requires", []) + app.get("macOS", {}).get("requires", [])
+
+
+def test_plan(src, repo_path, pcfg):
+    """(carpeta donde ejecutar pytest, dependencias) o None si el proyecto no tiene tests."""
+    if pcfg.get("tests") is False:
+        return None
+    rel = pcfg.get("tests_dir", pcfg.get("dmg") or ".")
+    tdir = src / rel
+    if not ((tdir / "tests").is_dir() or any(tdir.glob("test_*.py"))):
+        return None
+    reqs = None
+    # requirements.txt del commit o, si aún no está commiteado, el de la carpeta de trabajo.
+    for base in (tdir, repo_path / rel):
+        if (base / "requirements.txt").is_file():
+            reqs = _read_requirements(base / "requirements.txt")
+            break
+    if reqs is None and (tdir / "pyproject.toml").is_file():
+        reqs = _briefcase_requirements(tdir / "pyproject.toml")
+    reqs = list(reqs or [])
+    drop = {d.lower() for d in pcfg.get("sin_dependencias", [])}
+    reqs = [r for r in reqs if re.split(r"[<>=~!\[; ]", r, 1)[0].lower() not in drop]
+    reqs += pcfg.get("dependencias_extra", []) + ["pytest", "pytest-html"]
+    return tdir, list(dict.fromkeys(reqs))
+
+
+def ensure_env(name, reqs, cfg, logf):
+    """Entorno Python del proyecto con esas dependencias. Se reconstruye si cambian."""
+    python = cfg["python_tests"]
+    env_dir = ENVS_DIR / name
+    key = hashlib.sha256(json.dumps([python, sorted(reqs)]).encode()).hexdigest()
+    marker = env_dir / ".dependencias"
+    py = env_dir / "bin" / "python"
+    if py.exists() and marker.exists() and marker.read_text() == key:
+        return py
+    logf.write(f"\n===== Preparando entorno de tests ({python}) =====\n{chr(10).join(reqs)}\n")
+    logf.flush()
+    shutil.rmtree(env_dir, ignore_errors=True)
+    ENVS_DIR.mkdir(parents=True, exist_ok=True)
+    steps = [[python, "-m", "venv", str(env_dir)],
+             [str(py), "-m", "pip", "install", "-q", "--upgrade", "pip"],
+             [str(py), "-m", "pip", "install", "-q", *reqs]]
+    for cmd in steps:
+        r = subprocess.run(cmd, stdout=logf, stderr=subprocess.STDOUT, timeout=TESTS_TIMEOUT)
+        if r.returncode != 0:
+            shutil.rmtree(env_dir, ignore_errors=True)
+            raise RuntimeError("no se pudieron instalar las dependencias de los tests")
+    marker.write_text(key)
+    return py
+
+
+def parse_junit(xml_path):
+    root = ET.parse(xml_path).getroot()
+    suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
+    tot = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
+    for s in suites:
+        for k in tot:
+            tot[k] += int(s.get(k, 0) or 0)
+    return tot
+
+
+def run_tests(name, src, repo_path, pcfg, cfg, build_id, logf, env):
+    """Devuelve dict con los resultados, o None si el proyecto no tiene tests."""
+    plan = test_plan(src, repo_path, pcfg)
+    if plan is None:
+        logf.write("\n===== Tests: el proyecto no tiene tests =====\n")
+        return None
+    tdir, reqs = plan
+    res = {"tests_total": 0, "tests_passed": 0, "tests_failed": 0, "tests_errors": 0,
+           "tests_skipped": 0, "report_path": None, "error": None}
+    try:
+        py = ensure_env(name, reqs, cfg, logf)
+    except Exception as e:  # noqa: BLE001
+        res["error"] = str(e)
+        return res
+    reports = REPORTS_DIR / name
+    reports.mkdir(parents=True, exist_ok=True)
+    report = reports / f"{name}_{build_id}.html"
+    xml = Path(tempfile.mkdtemp(prefix="junit-")) / "junit.xml"
+    cmd = [str(py), "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "addopts=",
+           f"--junitxml={xml}", f"--html={report}", "--self-contained-html"]
+    logf.write(f"\n===== Tests (pytest) en {tdir.relative_to(src) if tdir != src else '.'} =====\n$ {' '.join(cmd)}\n")
+    logf.flush()
+    try:
+        r = subprocess.run(cmd, cwd=tdir, env=env, stdout=logf, stderr=subprocess.STDOUT, timeout=TESTS_TIMEOUT)
+        logf.write(f"----- código de salida: {r.returncode}\n")
+        if r.returncode == 5:      # pytest: no se ha recogido ningún test
+            return None
+        if xml.exists():
+            t = parse_junit(xml)
+            res.update(tests_total=t["tests"], tests_failed=t["failures"], tests_errors=t["errors"],
+                       tests_skipped=t["skipped"],
+                       tests_passed=t["tests"] - t["failures"] - t["errors"] - t["skipped"])
+        if r.returncode not in (0, 1) or not xml.exists():
+            res["error"] = f"pytest terminó con código {r.returncode}"
+    except subprocess.TimeoutExpired:
+        res["error"] = "los tests tardaron demasiado"
+    finally:
+        shutil.rmtree(xml.parent, ignore_errors=True)
+    res["report_path"] = str(report) if report.exists() else None
+    prune_files(reports, "*.html", cfg["logs_por_proyecto_a_conservar"])
+    return res
 
 
 # ---------------------------------------------------------------- compilación
 
-def run_step(title, cmd, logf, cwd, env=None, shell=False):
-    logf.write(f"\n===== {title} =====\n$ {cmd if shell else ' '.join(map(str, cmd))}\n")
+def run_step(title, cmd, logf, cwd, env=None):
+    logf.write(f"\n===== {title} =====\n$ {' '.join(map(str, cmd))}\n")
     logf.flush()
-    r = subprocess.run(cmd, cwd=cwd, env=env, shell=shell, stdout=logf, stderr=subprocess.STDOUT,
-                       timeout=BUILD_TIMEOUT)
+    r = subprocess.run(cmd, cwd=cwd, env=env, stdout=logf, stderr=subprocess.STDOUT, timeout=BUILD_TIMEOUT)
     logf.write(f"----- código de salida: {r.returncode}\n")
     logf.flush()
     return r.returncode == 0
@@ -253,9 +430,9 @@ def prune_dev(folder, keep):
             f.unlink(missing_ok=True)
 
 
-def prune_logs(folder, keep):
-    logs = sorted(folder.glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
-    for old in logs[keep:]:
+def prune_files(folder, pattern, keep):
+    files = sorted(folder.glob(pattern), key=lambda p: p.stat().st_mtime, reverse=True)
+    for old in files[keep:]:
         old.unlink(missing_ok=True)
 
 
@@ -275,68 +452,81 @@ def build(row, cfg):
     log_path = repo_logs / f"{stamp}_{kind}_{safe_ref}.log"
     started = time.time()
     artifacts, problems = [], []
-    version = ref[1:] if kind == "tag" and ref.startswith("v") else None
+    is_tag = kind == "tag"
+    version = ref[1:] if is_tag and ref.startswith("v") else None
+    tests = None
 
-    env = dict(os.environ, GIT_REF=sha, SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy")
+    env = dict(os.environ, SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy")
     with open(log_path, "w") as logf, tempfile.TemporaryDirectory(prefix=f"compilador-{name}-") as tmp:
         logf.write(f"{name} | {kind} {ref} | {sha} | {now()}\n")
-        if kind == "commit":
-            out_dir = path / "dist" / "dev"
-            env["OUT_DIR"] = str(out_dir)
-            if run_step("Paquete de código (build.sh)", ["bash", "build.sh"], logf, path, env):
-                artifacts += new_files(out_dir, started)
-                prune_dev(out_dir, cfg["paquetes_commit_a_conservar"])
-            else:
-                problems.append("build.sh falló")
-            tests = pcfg.get("tests")
-            if tests:
-                src = Path(tmp) / "src"
-                export_tree(path, sha, src)
-                cmd = tests.replace("{repo}", str(path))
-                if not run_step("Tests", cmd, logf, src / pcfg.get("tests_dir", "."), env, shell=True):
-                    problems.append("tests fallidos")
-        else:  # tag
-            out_dir = path / "dist"
-            env["OUT_DIR"] = str(out_dir)
-            env["GIT_REF"] = ref
-            if run_step("Paquete de código (build.sh)", ["bash", "build.sh", ref], logf, path, env):
-                artifacts += new_files(out_dir, started)
-            else:
-                problems.append("build.sh falló")
-            app_dir = pcfg.get("dmg")
-            if app_dir is not None:
-                src = Path(tmp) / "src"
-                export_tree(path, ref, src)
-                app = src / app_dir
-                n = set_version(app / "pyproject.toml", version or ref)
-                logf.write(f"\nversion = {version or ref} en pyproject.toml ({n} cambio)\n")
-                briefcase = Path(cfg["briefcase"])
-                if not briefcase.is_absolute():
-                    briefcase = BASE / briefcase
-                ok = run_step("App de macOS (.dmg con Briefcase)",
-                              [str(briefcase), "package", "macOS", "--packaging-format", "dmg",
-                               "--adhoc-sign", "--no-input"], logf, app, env)
-                dmgs = list((app / "dist").glob("*.dmg")) if ok else []
-                if dmgs:
-                    out_dir.mkdir(parents=True, exist_ok=True)
-                    for d in dmgs:
-                        target = out_dir / d.name
-                        shutil.move(str(d), target)
-                        artifacts.append(str(target))
-                else:
-                    problems.append(".dmg falló")
-        if version is None:
-            m = re.search(r"^Construyendo \S+?-(\S+)", log_path.read_text(), re.M)
-            version = m.group(1) if m else sha[:7]
+        src = Path(tmp) / "src"
+        export_tree(path, sha, src)
 
-    prune_logs(repo_logs, cfg["logs_por_proyecto_a_conservar"])
-    if not problems:
-        status = "ok"
-    elif problems == ["tests fallidos"]:
+        # 1) Paquete de código
+        out_dir = path / "dist" if is_tag else path / "dist" / "dev"
+        benv = dict(env, OUT_DIR=str(out_dir), GIT_REF=ref if is_tag else sha)
+        args = ["bash", "build.sh"] + ([ref] if is_tag else [])
+        if run_step("Paquete de código (build.sh)", args, logf, path, benv):
+            artifacts += new_files(out_dir, started)
+            if not is_tag:
+                prune_dev(out_dir, cfg["paquetes_commit_a_conservar"])
+        else:
+            problems.append("build.sh falló")
+
+        # 2) App de macOS (solo en tags de apps Briefcase)
+        app_dir = pcfg.get("dmg")
+        if is_tag and app_dir is not None:
+            app_src = Path(tmp) / "app"
+            export_tree(path, sha, app_src)
+            app = app_src / app_dir
+            n = set_version(app / "pyproject.toml", version or ref)
+            logf.write(f"\nversion = {version or ref} en pyproject.toml ({n} cambio)\n")
+            briefcase = Path(cfg["briefcase"])
+            if not briefcase.is_absolute():
+                briefcase = BASE / briefcase
+            ok = run_step("App de macOS (.dmg con Briefcase)",
+                          [str(briefcase), "package", "macOS", "--packaging-format", "dmg",
+                           "--adhoc-sign", "--no-input"], logf, app, env)
+            dmgs = list((app / "dist").glob("*.dmg")) if ok else []
+            if dmgs:
+                out_dir.mkdir(parents=True, exist_ok=True)
+                for d in dmgs:
+                    target = out_dir / d.name
+                    shutil.move(str(d), target)
+                    artifacts.append(str(target))
+            else:
+                problems.append(".dmg falló")
+
+        # 3) Tests con informe HTML
+        tests = run_tests(name, src, path, pcfg, cfg, row["id"], logf, env)
+
+        if version is None:
+            # La misma versión que pone build.sh: git describe sin la "v" inicial.
+            try:
+                version = re.sub(r"^v", "", git(path, "describe", "--tags", "--always", sha).strip())
+            except Exception:  # noqa: BLE001
+                version = sha[:7]
+
+    prune_files(repo_logs, "*.log", cfg["logs_por_proyecto_a_conservar"])
+    build_ok = not problems
+    tests_ok = tests is None or (not tests["error"] and tests["tests_failed"] == 0 and tests["tests_errors"] == 0)
+    if tests and tests["error"]:
+        problems.append(tests["error"])
+    elif tests and not tests_ok:
+        problems.append(f"tests: {tests['tests_passed']}/{tests['tests_total']}")
+    if not build_ok:
+        status = "error"
+    elif not tests_ok:
         status = "tests fallidos"
     else:
-        status = "error"
-    return status, version, artifacts, str(log_path), "; ".join(problems) or None
+        status = "ok"
+    return {
+        "status": status, "version": version, "build_ok": int(build_ok),
+        "artifacts": json.dumps(artifacts), "log_path": str(log_path),
+        "message": "; ".join(problems) or None,
+        **({k: tests[k] for k in ("tests_total", "tests_passed", "tests_failed", "tests_errors",
+                                  "tests_skipped", "report_path")} if tests else {}),
+    }
 
 
 def notify(cfg, title, text):
@@ -349,7 +539,7 @@ def notify(cfg, title, text):
 
 def worker():
     while not _stop.is_set():
-        _work.wait(timeout=30)
+        _work.wait(timeout=20)
         _work.clear()
         while not _stop.is_set():
             with db() as conn:
@@ -358,28 +548,39 @@ def worker():
                     break
                 conn.execute("UPDATE builds SET status='en curso', started_at=? WHERE id=?", (now(), row["id"]))
             cfg = load_config()
-            label = f"{row['repo']} {row['ref']}" + (f" ({row['sha'][:7]})" if row["kind"] == "commit" else "")
+            label = f"{row['repo']} {row['ref']}" + ("" if row["kind"] == "tag" else f" ({row['sha'][:7]})")
             log.info("Compilando %s %s", row["kind"], label)
             try:
-                status, version, artifacts, log_path, message = build(row, cfg)
+                result = build(row, cfg)
             except Exception as e:  # noqa: BLE001
                 log.exception("Error compilando %s", label)
-                status, version, artifacts, log_path, message = "error", None, [], None, str(e)
+                result = {"status": "error", "build_ok": 0, "message": str(e)}
+            result["finished_at"] = now()
+            cols = ", ".join(f"{k}=?" for k in result)
             with db() as conn:
-                conn.execute(
-                    "UPDATE builds SET status=?, finished_at=?, version=?, artifacts=?, log_path=?, message=? WHERE id=?",
-                    (status, now(), version, json.dumps(artifacts), log_path, message, row["id"]))
-            log.info("Resultado %s: %s %s", label, status, message or "")
+                conn.execute(f"UPDATE builds SET {cols} WHERE id=?", [*result.values(), row["id"]])
+            log.info("Resultado %s: %s %s", label, result["status"], result.get("message") or "")
             what = "Versión" if row["kind"] == "tag" else "Commit"
-            if status == "ok":
-                notify(cfg, f"✅ {row['repo']}", f"{what} {version} compilado ({len(artifacts)} ficheros)")
+            tests = (f", tests {result['tests_passed']}/{result['tests_total']}"
+                     if result.get("tests_total") is not None else "")
+            version = result.get("version") or row["ref"]
+            if result["status"] == "ok":
+                notify(cfg, f"🟢 {row['repo']}", f"{what} {version} compilado{tests}")
             else:
-                notify(cfg, f"❌ {row['repo']}", f"{what} {version or row['ref']}: {message}")
+                notify(cfg, f"🔴 {row['repo']}", f"{what} {version}: {result.get('message')}")
 
 
 # --------------------------------------------------------------------- main
 
 def main():
+    parser = argparse.ArgumentParser(description="Demonio de compilación local")
+    parser.add_argument("--compilar", nargs="*", metavar="PROYECTO",
+                        help="encola una compilación del commit actual de esos proyectos (sin nombres: todos)")
+    args = parser.parse_args()
+    if args.compilar is not None:
+        enqueue_manual(args.compilar)
+        return
+
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     handler = RotatingFileHandler(LOG_DIR / "compilador.log", maxBytes=1_000_000, backupCount=3)
     logging.basicConfig(level=logging.INFO, handlers=[handler, logging.StreamHandler(sys.stdout)],
@@ -389,8 +590,8 @@ def main():
     signal.signal(signal.SIGINT, lambda *_: _stop.set())
 
     cfg = load_config()
-    log.info("Demonio arrancado. Vigilando %s cada %ss (config: %s)",
-             cfg["carpeta_proyectos"], cfg["intervalo_segundos"], CONFIG_PATH)
+    log.info("Demonio arrancado. Vigilando %s cada %ss (BD: %s)",
+             cfg["carpeta_proyectos"], cfg["intervalo_segundos"], DB_PATH)
     t = threading.Thread(target=worker, name="worker", daemon=True)
     t.start()
     _work.set()  # retoma pendientes de una ejecución anterior

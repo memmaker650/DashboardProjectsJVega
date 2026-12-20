@@ -3,6 +3,7 @@ import json
 import logging
 import mimetypes
 import os
+import re
 import signal
 import threading
 from datetime import datetime, timezone
@@ -15,6 +16,7 @@ import github_sync
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
+REPORTS_DIR = (BASE_DIR / "daemon" / "informes").resolve()
 
 HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8765"))
@@ -131,7 +133,24 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"repos": repos, "orphan_packages": orphan_packages, **self._status_payload()})
         if path == "/healthz":
             return self._json(200, {"ok": True})
+        m = re.fullmatch(r"/informes/(\d+)", path)
+        if m:
+            return self._report(int(m.group(1)))
         self.send_error(404)
+
+    def _report(self, build_id):
+        """Informe HTML de pytest de una compilación local (generado por el demonio)."""
+        stored = db.report_path(DB_PATH, build_id)
+        target = Path(stored).resolve() if stored else None
+        if not target or REPORTS_DIR not in target.parents or not target.is_file():
+            self.send_error(404, "Informe no encontrado")
+            return
+        body = target.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_POST(self):
         path = urlparse(self.path).path

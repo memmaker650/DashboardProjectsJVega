@@ -58,6 +58,11 @@ plutil -lint "$PLIST" >/dev/null
 
 # 3) (Re)cargar el agente.
 launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+# bootout es asíncrono: espera a que el servicio anterior desaparezca antes de cargarlo otra vez.
+for _ in $(seq 1 30); do
+  launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 || break
+  sleep 0.5
+done
 launchctl bootstrap "$DOMAIN" "$PLIST"
 sleep 2
 if launchctl print "$DOMAIN/$LABEL" 2>/dev/null | grep -q "state = running"; then

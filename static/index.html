@@ -22,7 +22,7 @@
          background: var(--bg); color: var(--text); }
   a { color: var(--accent); text-decoration: none; }
   a:hover { text-decoration: underline; }
-  .wrap { max-width: 1400px; margin: 0 auto; padding: 24px; }
+  .wrap { max-width: 1600px; margin: 0 auto; padding: 24px; }
   header { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
   h1 { font-size: 22px; margin: 0; }
   .sub { color: var(--muted); margin-top: 2px; }
@@ -56,7 +56,7 @@
   tbody tr.main:hover { background: var(--row-hover); }
   tbody tr:last-child td { border-bottom: 0; }
   .name { font-weight: 600; }
-  .desc { color: var(--muted); font-size: 13px; max-width: 360px; }
+  .desc { color: var(--muted); font-size: 13px; max-width: 280px; }
   .chip { display: inline-block; font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--chip);
           color: var(--muted); margin-left: 6px; vertical-align: 1px; }
   .tag { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; background: var(--accent-soft);
@@ -65,6 +65,10 @@
   .none { color: var(--muted); opacity: .6; }
   .pkg-name { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; word-break: break-all; }
   .meta { color: var(--muted); font-size: 12px; }
+  .tests { white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .dot { font-size: 12px; }
+  .ref { max-width: 150px; overflow-wrap: anywhere; }
+  .when { white-space: nowrap; font-variant-numeric: tabular-nums; }
   tr.detail td { background: var(--bg); }
   .detail-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
   .detail-grid h3 { font-size: 13px; margin: 0 0 6px; }
@@ -115,6 +119,9 @@
           <th data-key="release">Última release</th>
           <th data-key="pkg">Último paquete</th>
           <th data-key="pushed">Último push</th>
+          <th data-key="build" title="Última compilación local (demonio)">Compilación</th>
+          <th data-key="tests" title="Tests de la última compilación local">Tests</th>
+          <th data-key="buildDate">Fecha compilación</th>
         </tr>
       </thead>
       <tbody id="rows"></tbody>
@@ -187,7 +194,47 @@ const sorters = {
   release: (r) => r.latest_release_date || "",
   pkg: (r) => r._pkg?.date || "",
   pushed: (r) => r.pushed_at || "",
+  build: (r) => (r.local_build ? (r.local_build.build_ok ? "2" : "1") : "0"),
+  tests: (r) => { const b = r.local_build; return b && b.tests_total ? b.tests_passed / b.tests_total : -1; },
+  buildDate: (r) => r.local_build?.finished_at || "",
 };
+
+const ok = (good) => `<span class="dot" role="img" aria-label="${good ? "correcto" : "fallido"}">${good ? "🟢" : "🔴"}</span>`;
+
+function buildCells(r) {
+  const b = r.local_build;
+  const running = r.local_building ? `<div class="meta">⏳ compilando…</div>` : "";
+  if (!b) {
+    const none = `<span class="none">—</span>`;
+    return `<td>${none}${running}</td><td>${none}</td><td>${none}</td>`;
+  }
+  const what = b.kind === "tag" ? `tag ${b.ref}` : `${b.ref} @ ${(b.sha || "").slice(0, 7)}`;
+  const build = `<span title="${esc(b.message || (b.build_ok ? "Compilación correcta" : ""))}">${ok(b.build_ok)}</span>` +
+    `<div class="meta ref">${esc(what)}</div>${running}`;
+  let tests;
+  if (b.tests_total == null) {
+    tests = `<span class="none" title="El proyecto no tiene tests">—</span>`;
+  } else {
+    const all = b.tests_total > 0 && !b.tests_failed && !b.tests_errors &&
+      b.tests_passed + (b.tests_skipped || 0) === b.tests_total;
+    const label = `${b.tests_passed}/${b.tests_total}`;
+    const txt = b.has_report
+      ? `<a href="/informes/${b.id}" target="_blank" rel="noopener" onclick="event.stopPropagation()" title="Abrir informe HTML de pytest">${label}</a>`
+      : label;
+    const detail = [b.tests_failed ? `${b.tests_failed} fallidos` : "", b.tests_errors ? `${b.tests_errors} con error` : "",
+      b.tests_skipped ? `${b.tests_skipped} omitidos` : ""].filter(Boolean).join(" · ");
+    tests = `<span class="tests">${txt} ${ok(all)}</span>${detail ? `<div class="meta">${detail}</div>` : ""}`;
+  }
+  return `<td>${build}</td><td>${tests}</td><td>${localDateTime(b.finished_at)}</td>`;
+}
+
+// "2026-12-20 10:05:33" (hora local del demonio) -> "20/12/2026 10:05" + "hace 3 min"
+function localDateTime(s) {
+  const m = /^(\d{4})-(\d\d)-(\d\d)[ T](\d\d):(\d\d)/.exec(s || "");
+  if (!m) return `<span class="none">—</span>`;
+  const d = new Date(+m[1], m[2] - 1, +m[3], +m[4], +m[5]);
+  return `<span class="when">${m[3]}/${m[2]}/${m[1]} ${m[4]}:${m[5]}</span><br>${dateHtml(d.toISOString())}`;
+}
 
 function render() {
   const list = filtered();
@@ -203,7 +250,7 @@ function render() {
   $("count").textContent = `${list.length} de ${state.repos.length} proyectos`;
 
   if (!list.length) {
-    $("rows").innerHTML = `<tr><td colspan="6" class="empty">${
+    $("rows").innerHTML = `<tr><td colspan="9" class="empty">${
       state.repos.length ? "Ningún proyecto coincide con los filtros." :
       (state.status?.syncing ? "Sincronizando con GitHub…" : "Aún no hay datos. Pulsa «Sincronizar ahora».")}</td></tr>`;
     return;
@@ -232,6 +279,7 @@ function render() {
       <td>${rel}</td>
       <td>${pkg}${extra > 1 ? `<div class="meta">+${extra - 1} más (clic para ver)</div>` : ""}</td>
       <td>${dateHtml(r.pushed_at)}</td>
+      ${buildCells(r)}
     </tr>`;
     if (state.open.has(r.full_name)) row += detailRow(r);
     return row;
@@ -247,7 +295,7 @@ function detailRow(r) {
     ? `<ul>${r.packages.map((p) => `<li><a class="pkg-name" href="${esc(p.html_url)}" target="_blank" rel="noopener">${esc(p.name)}</a>
         <span class="meta">${esc(p.package_type)} · ${esc(p.latest_version || "?")}</span> ${dateHtml(p.version_created_at)}</li>`).join("")}</ul>`
     : `<span class="none">Sin paquetes en GitHub Packages.</span>`;
-  return `<tr class="detail"><td colspan="6"><div class="detail-grid">
+  return `<tr class="detail"><td colspan="9"><div class="detail-grid">
     <div><h3>Ficheros de la última release ${r.latest_release_tag ? `(${esc(r.latest_release_tag)})` : ""}</h3>${assets}</div>
     <div><h3>GitHub Packages</h3>${pkgs}</div>
   </div></td></tr>`;
@@ -294,6 +342,9 @@ async function load() {
   renderHeader();
   render();
   if (data.syncing) startPolling();
+  // Mientras el demonio compila algo, refresca cada 10 s para ver el resultado al terminar.
+  clearTimeout(state.buildTimer);
+  if (state.repos.some((r) => r.local_building)) state.buildTimer = setTimeout(() => load().catch(() => {}), 10000);
 }
 
 function startPolling() {

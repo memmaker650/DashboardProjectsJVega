@@ -9,3 +9,5 @@ dist/
 # Demonio de compilación local
 daemon/.venv/
 daemon/logs/
+daemon/envs/
+daemon/informes/
