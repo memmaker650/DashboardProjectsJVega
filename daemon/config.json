@@ -1,0 +1,30 @@
+{
+  "carpeta_proyectos": "~/PycharmProjects",
+  "intervalo_segundos": 15,
+  "patron_tags": "v*",
+  "paquetes_commit_a_conservar": 5,
+  "logs_por_proyecto_a_conservar": 30,
+  "notificaciones": true,
+  "briefcase": ".venv/bin/briefcase",
+  "excluir": [
+    "FPGA4U_ch"
+  ],
+  "repos_extra": [],
+  "proyectos": {
+    "LaberintoPython": {
+      "tests": "{repo}/venv2/bin/python -m pytest -q -p no:cacheprovider"
+    },
+    "BikeCompFollowUp": {
+      "dmg": "bikecompfollowapp"
+    },
+    "BolsaPy": {
+      "dmg": "bolsapy"
+    },
+    "OrbesApp": {
+      "dmg": "."
+    },
+    "RuneQuest": {
+      "dmg": "."
+    }
+  }
+}

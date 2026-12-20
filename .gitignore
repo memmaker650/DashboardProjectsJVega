@@ -5,3 +5,7 @@ run/
 __pycache__/
 *.pyc
 dist/
+
+# Demonio de compilación local
+daemon/.venv/
+daemon/logs/

@@ -185,6 +185,8 @@ build.sh
   build.sh             Genera el paquete versionado
   dist/                Paquetes generados por build.sh (no se suben a Git)
   .github/workflows/   Integración continua y releases (GitHub Actions)
+  daemon/              Demonio de compilación local (ver sección 9)
+  data/builds.db       Historial de compilaciones del demonio
 
 
 ------------------------------------------------------------------------------
@@ -265,3 +267,88 @@ sincronización (o al pulsar "Sincronizar ahora").
 Para usar esto en otros proyectos: copia .github/workflows/ y build.sh y
 cambia en build.sh el nombre (NAME), la lista de ficheros (FILES) y, si hace
 falta, cómo se compila.
+
+
+------------------------------------------------------------------------------
+9. DEMONIO DE COMPILACIÓN LOCAL (daemon/)
+------------------------------------------------------------------------------
+
+Un proceso que corre siempre en segundo plano en este Mac y vigila tus
+proyectos. No depende de GitHub: compila en local, en cuanto detecta:
+
+  Un commit nuevo en cualquier rama (también los que llegan con git pull)
+    -> ejecuta build.sh y deja un paquete de prueba en
+       <proyecto>/dist/dev/<Proyecto>-<versión>.tar.gz/.zip/.sha256
+       (la versión sale de git describe, p. ej. 1.2.0-3-gabc1234).
+       Se conservan los 5 últimos.
+    -> si el proyecto tiene "tests" en config.json, los pasa.
+
+  Un tag nuevo que empiece por "v" (p. ej. v1.2.0)
+    -> ejecuta build.sh con esa versión:
+       <proyecto>/dist/<Proyecto>-1.2.0.tar.gz/.zip/.sha256
+    -> en las apps Briefcase (BikeCompFollowUp, BolsaPy, OrbesApp,
+       RuneQuest) genera además <proyecto>/dist/<App>-1.2.0.dmg
+
+Al terminar cada compilación sale una notificación de macOS (✅ / ❌).
+
+Solo vigila los repos de ~/PycharmProjects (y un nivel más abajo) que
+tengan build.sh. Si añades build.sh a un proyecto nuevo, lo detecta solo.
+La primera vez que ve un proyecto solo "toma nota" de sus commits y tags:
+compila a partir de los cambios siguientes.
+
+Compila el código guardado en git (el commit o el tag), no lo que tengas
+sin commitear. No modifica tus repositorios.
+
+Si haces varios commits seguidos antes de que empiece a compilar, solo
+compila el último. Si el Mac estaba apagado o el demonio parado, al
+arrancar compila lo que haya cambiado mientras tanto.
+
+Comandos (en la carpeta daemon/):
+
+    ./instalar.sh      Lo instala y arranca. Se inicia solo en cada inicio
+                       de sesión y se reinicia si se cae. Crea daemon/.venv
+                       con Briefcase (para los .dmg). Repetirlo lo reinstala.
+    ./estado.sh        ¿Está en marcha? Proyectos vigilados y últimas
+                       compilaciones (./estado.sh 30 para ver 30).
+    ./desinstalar.sh   Lo para y quita el arranque automático. No borra
+                       paquetes, historial ni logs.
+
+Logs:
+    daemon/logs/compilador.log                 qué detecta y qué compila
+    daemon/logs/builds/<proyecto>/*.log        salida completa de cada
+                                               compilación (se guardan 30)
+
+Configuración: daemon/config.json (se relee en cada vuelta, no hace falta
+reiniciar):
+
+    carpeta_proyectos            dónde buscar repos (~/PycharmProjects)
+    intervalo_segundos           cada cuánto mira si hay cambios (15)
+    patron_tags                  qué tags generan versión ("v*")
+    paquetes_commit_a_conservar  paquetes de prueba en dist/dev (5)
+    logs_por_proyecto_a_conservar                                (30)
+    notificaciones               true / false
+    excluir                      ["Proyecto", ...] para no vigilarlos
+    repos_extra                  ["/ruta/a/otro/repo", ...] fuera de la
+                                 carpeta de proyectos
+    proyectos                    ajustes por proyecto:
+        "tests": "comando"       tests tras cada commit. {repo} = ruta del
+                                 proyecto (para usar su venv). Se ejecutan
+                                 sobre una copia del commit.
+        "dmg": "carpeta"         carpeta con el pyproject.toml de Briefcase
+                                 ("." si está en la raíz).
+
+    Ejemplo, para pasar los tests de BikeCompFollowUp tras cada commit
+    (necesita un venv con sus dependencias en bikecompfollowapp/venv):
+        "BikeCompFollowUp": { "dmg": "bikecompfollowapp",
+                              "tests": "{repo}/bikecompfollowapp/venv/bin/python -m pytest -q",
+                              "tests_dir": "bikecompfollowapp" }
+
+Relación con GitHub: son independientes. Al subir un tag, GitHub genera
+la release (lo que muestra el dashboard) y el demonio genera la misma
+versión en tu Mac, en dist/. El historial local queda en data/builds.db.
+
+Problemas:
+  - No sale ninguna notificación: Ajustes del Sistema > Notificaciones >
+    "Script Editor" (o "osascript") > Permitir.
+  - Falla un .dmg: mira el log en daemon/logs/builds/<proyecto>/.
+  - Tras mover la carpeta del dashboard: ejecuta otra vez ./instalar.sh.
