@@ -259,7 +259,8 @@ function render() {
   $("rows").innerHTML = list.map((r) => {
     const chips = [r.is_private ? "privado" : "", r.is_fork ? "fork" : "", r.is_archived ? "archivado" : ""]
       .filter(Boolean).map((c) => `<span class="chip">${c}</span>`).join("");
-    const tag = r.latest_tag ? `<span class="tag">${esc(r.latest_tag)}</span><br>${dateHtml(r.latest_tag_date)}` : `<span class="none">—</span>`;
+    const tag = r.latest_tag ? `<span class="tag">${esc(r.latest_tag)}</span><br>${dateHtml(r.latest_tag_date)}` +
+      (r.tag_local ? `<div class="meta" title="Este tag está en tu Mac, pero no estaba en GitHub en la última sincronización. Súbelo con: git push origin ${esc(r.latest_tag)}">💻 sin subir a GitHub</div>` : "") : `<span class="none">—</span>`;
     const rel = r.latest_release_tag
       ? `<a href="${esc(r.latest_release_url)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">${esc(r.latest_release_name || r.latest_release_tag)}</a>
          ${r.latest_release_name && r.latest_release_name !== r.latest_release_tag ? `<span class="tag">${esc(r.latest_release_tag)}</span>` : ""}

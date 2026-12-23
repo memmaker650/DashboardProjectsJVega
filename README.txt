@@ -83,7 +83,10 @@ Tabla de proyectos, una fila por repositorio:
   - Proyecto        Nombre (enlace a GitHub), descripción y etiquetas
                     privado / fork / archivado.
   - Lenguaje        Lenguaje principal.
-  - Último tag      El tag cuyo commit es más reciente, con su fecha.
+  - Último tag      El tag cuyo commit es más reciente, con su fecha. Si solo
+                    está en tu Mac (en un proyecto que vigila el demonio)
+                    aparece con "💻 sin subir a GitHub". Tras subirlo, el
+                    aviso desaparece en la siguiente sincronización.
   - Última release  La release marcada como "latest" en GitHub, con fecha.
   - Último paquete  El elemento más reciente entre:
                       * los ficheros adjuntos a la última release

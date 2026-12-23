@@ -1,5 +1,6 @@
 """Capa de acceso a SQLite para el dashboard de GitHub."""
 import sqlite3
+from datetime import datetime
 from contextlib import contextmanager
 
 SCHEMA = """
@@ -167,8 +168,34 @@ def load_dashboard(path):
             repo = by_name.get(p["repo_full_name"])
             (repo["packages"] if repo is not None else orphan_packages).append(dict(p))
 
+        attach_local_tags(conn, repos)
         attach_local_builds(conn, repos)
         return repos, orphan_packages
+
+
+def _when(iso):
+    """Fecha ISO -> segundos (GitHub mezcla fechas en UTC y con zona horaria)."""
+    return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp() if iso else 0
+
+
+def attach_local_tags(conn, repos):
+    """Si el tag más reciente está en este Mac pero no en GitHub, es el que se muestra
+    como último tag, con tag_local=True. Los tags locales los apunta el demonio."""
+    for r in repos:
+        r["tag_local"] = False
+    if "date" not in [c["name"] for c in conn.execute("PRAGMA table_info(daemon_refs)")]:
+        return
+    latest = {}
+    for t in conn.execute("""
+        SELECT lower(d.full_name) AS fn, substr(f.ref, length('refs/tags/') + 1) AS tag, f.date
+        FROM daemon_refs f JOIN daemon_repos d ON d.repo = f.repo
+        WHERE f.ref LIKE 'refs/tags/%' AND f.date IS NOT NULL AND d.full_name IS NOT NULL
+        ORDER BY f.date, f.ref"""):
+        latest[t["fn"]] = t
+    for r in repos:
+        t = latest.get(r["full_name"].lower())
+        if t and t["tag"] != r["latest_tag"] and _when(t["date"]) > _when(r["latest_tag_date"]):
+            r.update(latest_tag=t["tag"], latest_tag_date=t["date"], tag_local=True)
 
 
 BUILD_COLUMNS = ("id", "repo", "kind", "ref", "sha", "status", "version", "build_ok", "finished_at",

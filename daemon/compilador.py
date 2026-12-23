@@ -41,7 +41,7 @@ import time
 import tomllib
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -94,7 +94,9 @@ CREATE TABLE IF NOT EXISTS daemon_repos (
     repo TEXT PRIMARY KEY, path TEXT, full_name TEXT, first_seen TEXT
 );
 CREATE TABLE IF NOT EXISTS daemon_refs (
-    repo TEXT, ref TEXT, sha TEXT, PRIMARY KEY (repo, ref)
+    repo TEXT, ref TEXT, sha TEXT,
+    date TEXT,               -- fecha del commit o del tag (UTC)
+    PRIMARY KEY (repo, ref)
 );
 CREATE TABLE IF NOT EXISTS builds (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -145,6 +147,8 @@ def init_db():
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with db() as conn:
         conn.executescript(SCHEMA)
+        if "date" not in [r["name"] for r in conn.execute("PRAGMA table_info(daemon_refs)")]:
+            conn.execute("ALTER TABLE daemon_refs ADD COLUMN date TEXT")
         # Lo que quedó a medias al parar el demonio se vuelve a hacer.
         conn.execute("UPDATE builds SET status='pendiente', started_at=NULL WHERE status='en curso'")
 
@@ -165,6 +169,17 @@ def current_refs(repo):
         ref, sha = line.rsplit(" ", 1)
         refs[ref] = sha
     return refs
+
+
+def ref_dates(repo):
+    """Fecha de cada rama y tag, en UTC y con el mismo formato que usa GitHub."""
+    out = git(repo, "for-each-ref", "--format=%(refname) %(creatordate:unix)", "refs/heads", "refs/tags")
+    dates = {}
+    for line in out.splitlines():
+        ref, _, stamp = line.rpartition(" ")
+        if stamp.isdigit():
+            dates[ref] = datetime.fromtimestamp(int(stamp), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return dates
 
 
 def github_full_name(repo):
@@ -231,6 +246,7 @@ def scan(cfg):
         for name, path in repos.items():
             try:
                 refs = current_refs(path)
+                dates = ref_dates(path)
             except Exception as e:  # noqa: BLE001
                 log.warning("No se pudo leer %s: %s", name, e)
                 continue
@@ -262,8 +278,8 @@ def scan(cfg):
                             enqueue(conn, name, path, "commit", branch, sha)
                             found = True
             conn.execute("DELETE FROM daemon_refs WHERE repo=?", (name,))
-            conn.executemany("INSERT INTO daemon_refs (repo, ref, sha) VALUES (?, ?, ?)",
-                             [(name, r, s) for r, s in refs.items()])
+            conn.executemany("INSERT INTO daemon_refs (repo, ref, sha, date) VALUES (?, ?, ?, ?)",
+                             [(name, r, s, dates.get(r)) for r, s in refs.items()])
     if found:
         _work.set()
 
