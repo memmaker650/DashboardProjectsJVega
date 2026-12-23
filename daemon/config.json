@@ -22,6 +22,14 @@
     },
     "RuneQuest": {
       "dmg": "."
+    },
+    "GeneticAlgo_v1": {
+      "python": "python3.14"
+    },
+    "myGPXlab": {
+      "dmg_script": "scripts/release.sh {tag} --skip-tests",
+      "python": "python3.14",
+      "pythonpath": "src"
     }
   },
   "python_tests": "python3.11"

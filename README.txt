@@ -93,7 +93,7 @@ Tabla de proyectos, una fila por repositorio:
   - Último push     Fecha del último push.
 
   Columnas de la compilación local (las rellena el demonio, sección 9):
-  - Compilación     🟢 si build.sh (y el .dmg, en los tags) terminó bien,
+  - Compilación     🟢 si el paquete (y el .dmg, si toca) se generó bien,
                     🔴 si falló. Debajo, qué se compiló (rama @ commit o tag).
                     Pasa el ratón por encima para ver el motivo del fallo.
   - Tests           Tests pasados / totales y 🟢 si pasan todos o 🔴 si
@@ -301,6 +301,15 @@ proyectos. No depende de GitHub: compila en local, en cuanto detecta:
     -> en las apps Briefcase (BikeCompFollowUp, BolsaPy, OrbesApp,
        RuneQuest) genera además <proyecto>/dist/<App>-1.2.0.dmg
 
+  Proyectos con build_dmg.sh en vez de build.sh (GeneticAlgo_v1)
+    -> ejecuta ese script pasándole la versión, sobre una copia del commit
+       o del tag, y copia el .dmg que deja en su dist/:
+         tag     <proyecto>/dist/<App>-v1.2.0.dmg
+         commit  <proyecto>/dist/dev/<App>-<versión>.dmg  (los 5 últimos)
+
+  myGPXlab: build.sh en cada commit y, en los tags, su scripts/release.sh
+    -> <proyecto>/dist/myGPXlab-1.2.0.dmg (se indica con "dmg_script")
+
 En todas las compilaciones (commit, tag o a mano) pasa además los tests
 con pytest y genera un informe HTML:
     daemon/informes/<proyecto>/<proyecto>_<id>.html  (se guardan 30)
@@ -308,7 +317,8 @@ El resultado (compilación 🟢/🔴, tests 45/50 🟢/🔴, fecha y hora) se gu
 en data/dashboard.db y sale en las columnas Compilación, Tests y Fecha
 compilación del dashboard.
 
-  - Los tests corren en un entorno Python 3.11 propio de cada proyecto
+  - Los tests corren en un entorno Python propio de cada proyecto (3.11,
+    salvo que se indique otro con "python" en config.json)
     (daemon/envs/<proyecto>), que el demonio crea solo con las dependencias
     del requirements.txt del proyecto o, en las apps Briefcase, del
     pyproject.toml (requires + test_requires + macOS). Solo se reconstruye
@@ -323,9 +333,11 @@ Al terminar cada compilación sale una notificación de macOS (🟢 / 🔴) con
 el resultado de los tests.
 
 Solo vigila los repos de ~/PycharmProjects (y un nivel más abajo) que
-tengan build.sh. Si añades build.sh a un proyecto nuevo, lo detecta solo.
+tengan un build.sh como los de estos proyectos (con GIT_REF y OUT_DIR) o un
+build_dmg.sh. Si añades uno a un proyecto nuevo, lo detecta solo.
 La primera vez que ve un proyecto solo "toma nota" de sus commits y tags:
-compila a partir de los cambios siguientes.
+compila a partir de los cambios siguientes. Para generar un tag que ya
+existía: ./compilar.sh Proyecto@v1.0
 
 Compila el código guardado en git (el commit o el tag), no lo que tengas
 sin commitear. No modifica tus repositorios.
@@ -345,6 +357,8 @@ Comandos (en la carpeta daemon/):
                        actual de todos los proyectos, sin esperar a un
                        commit nuevo. ./compilar.sh BolsaPy RuneQuest para
                        solo esos. Útil para rellenar el dashboard.
+                       ./compilar.sh GeneticAlgo_v1@v0.1 genera la versión
+                       de un tag que ya existe.
     ./desinstalar.sh   Lo para y quita el arranque automático. No borra
                        paquetes, historial ni logs.
 
@@ -370,6 +384,14 @@ reiniciar):
         "dmg": "carpeta"         carpeta con el pyproject.toml de Briefcase
                                  ("." si está en la raíz). Ahí se buscan
                                  también los tests.
+        "dmg_script": "script {tag} opciones"
+                                 script propio que genera el .dmg de un tag
+                                 en dist/. Se ejecuta en un clon temporal del
+                                 repo, así que debe estar en un commit de la
+                                 rama actual.
+        "python": "python3.14"   Python para los tests (y "dmg_script")
+        "pythonpath": "src"      carpeta con el código, si los tests la
+                                 necesitan en PYTHONPATH
         "tests": false           no pasar los tests de ese proyecto
         "tests_dir": "carpeta"   dónde ejecutar pytest, si no es la raíz
                                  ni la carpeta "dmg"

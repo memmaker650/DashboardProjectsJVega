@@ -1,7 +1,8 @@
 """Demonio de compilación local.
 
 Vigila los repositorios Git de la carpeta de proyectos y, en cada compilación:
-  * ejecuta build.sh (paquete de código);
+  * ejecuta build.sh (paquete de código) o, en los proyectos que no lo tienen,
+    su build_dmg.sh (app .dmg);
   * pasa los tests con pytest y genera un informe HTML (pytest-html);
   * en los tags de las apps Briefcase, genera también la app .dmg.
 
@@ -28,6 +29,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import signal
 import sqlite3
@@ -50,6 +52,9 @@ LOG_DIR = Path(os.environ.get("COMPILADOR_LOGS", BASE / "logs"))
 REPORTS_DIR = Path(os.environ.get("COMPILADOR_INFORMES", BASE / "informes"))
 ENVS_DIR = Path(os.environ.get("COMPILADOR_ENVS", BASE / "envs"))
 BUILD_TIMEOUT = 45 * 60
+# El bash de macOS, con ruta completa: si en el PATH hay otro solo para Intel (p. ej. en
+# /usr/local/bin), todo lo que lance correría como Intel y las apps saldrían solo para Intel.
+BASH = "/bin/bash"
 TESTS_TIMEOUT = 30 * 60
 
 log = logging.getLogger("compilador")
@@ -194,6 +199,12 @@ def compatible_build_sh(path):
     return "GIT_REF" in text and "OUT_DIR" in text
 
 
+def is_buildable(path):
+    """Un proyecto se vigila si tiene un build.sh compatible o un build_dmg.sh
+    (recibe la versión como argumento y deja el .dmg en dist/)."""
+    return compatible_build_sh(path / "build.sh") or (path / "build_dmg.sh").is_file()
+
+
 def discover(cfg):
     base = Path(cfg["carpeta_proyectos"]).expanduser()
     candidates = []
@@ -205,7 +216,7 @@ def discover(cfg):
     candidates += [Path(p).expanduser() for p in cfg["repos_extra"]]
     repos = {}
     for d in candidates:
-        if (d / ".git").exists() and compatible_build_sh(d / "build.sh") and d.name not in cfg["excluir"]:
+        if (d / ".git").exists() and is_buildable(d) and d.name not in cfg["excluir"]:
             repos.setdefault(d.name, d)
     return repos
 
@@ -266,22 +277,36 @@ def enqueue(conn, name, path, kind, ref, sha):
 
 
 def enqueue_manual(names):
-    """Encola una compilación del commit actual (HEAD) de los proyectos indicados (o de todos)."""
+    """Encola el commit actual (HEAD) de los proyectos indicados (o de todos), o un
+    tag que ya existe si se escribe Proyecto@tag. Devuelve False si algo no se pudo."""
     cfg = load_config()
     init_db()
     repos = discover(cfg)
-    if names:
-        unknown = [n for n in names if n not in repos]
-        if unknown:
-            print("No vigilados (¿sin build.sh compatible o excluidos?):", ", ".join(unknown))
-        repos = {n: p for n, p in repos.items() if n in names}
+    ok = True
     with db() as conn:
-        for name, path in repos.items():
-            branch = git(path, "rev-parse", "--abbrev-ref", "HEAD").strip()
-            sha = git(path, "rev-parse", "HEAD").strip()
-            enqueue(conn, name, path, "manual", branch, sha)
-            print(f"Encolado {name} ({branch} @ {sha[:7]})")
-    print("El demonio las irá compilando una a una. Sigue el progreso con daemon/estado.sh")
+        for item in names or repos:
+            name, _, tag = item.partition("@")
+            if name not in repos:
+                print(f"No vigilado: {name} (¿sin build.sh compatible ni build_dmg.sh, o excluido?)")
+                ok = False
+                continue
+            path = repos[name]
+            if tag:
+                try:
+                    sha = git(path, "rev-parse", "--verify", f"refs/tags/{tag}").strip()
+                except RuntimeError:
+                    print(f"{name} no tiene el tag {tag}")
+                    ok = False
+                    continue
+                enqueue(conn, name, path, "tag", tag, sha)
+                print(f"Encolado {name} (tag {tag})")
+            else:
+                branch = git(path, "rev-parse", "--abbrev-ref", "HEAD").strip()
+                sha = git(path, "rev-parse", "HEAD").strip()
+                enqueue(conn, name, path, "manual", branch, sha)
+                print(f"Encolado {name} ({branch} @ {sha[:7]})")
+    print("El demonio compila la cola de uno en uno. Sigue el progreso con daemon/estado.sh")
+    return ok
 
 
 # ------------------------------------------------------------------------ tests
@@ -327,9 +352,8 @@ def test_plan(src, repo_path, pcfg):
     return tdir, list(dict.fromkeys(reqs))
 
 
-def ensure_env(name, reqs, cfg, logf):
+def ensure_env(name, reqs, python, logf):
     """Entorno Python del proyecto con esas dependencias. Se reconstruye si cambian."""
-    python = cfg["python_tests"]
     env_dir = ENVS_DIR / name
     key = hashlib.sha256(json.dumps([python, sorted(reqs)]).encode()).hexdigest()
     marker = env_dir / ".dependencias"
@@ -372,10 +396,12 @@ def run_tests(name, src, repo_path, pcfg, cfg, build_id, logf, env):
     res = {"tests_total": 0, "tests_passed": 0, "tests_failed": 0, "tests_errors": 0,
            "tests_skipped": 0, "report_path": None, "error": None}
     try:
-        py = ensure_env(name, reqs, cfg, logf)
+        py = ensure_env(name, reqs, pcfg.get("python") or cfg["python_tests"], logf)
     except Exception as e:  # noqa: BLE001
         res["error"] = str(e)
         return res
+    if pcfg.get("pythonpath"):
+        env = dict(env, PYTHONPATH=str(tdir / pcfg["pythonpath"]))
     reports = REPORTS_DIR / name
     reports.mkdir(parents=True, exist_ok=True)
     report = reports / f"{name}_{build_id}.html"
@@ -436,6 +462,17 @@ def prune_files(folder, pattern, keep):
         old.unlink(missing_ok=True)
 
 
+def move_dmgs(origin, out_dir):
+    """Mueve los .dmg recién generados a la carpeta dist del proyecto."""
+    moved = []
+    for d in sorted(origin.glob("*.dmg")):
+        out_dir.mkdir(parents=True, exist_ok=True)
+        target = out_dir / d.name
+        shutil.move(str(d), target)
+        moved.append(str(target))
+    return moved
+
+
 def set_version(pyproject, version):
     text, n = re.subn(r'(?m)^version\s*=\s*"[^"]*"', f'version = "{version}"', pyproject.read_text(), count=1)
     pyproject.write_text(text)
@@ -462,20 +499,54 @@ def build(row, cfg):
         src = Path(tmp) / "src"
         export_tree(path, sha, src)
 
-        # 1) Paquete de código
         out_dir = path / "dist" if is_tag else path / "dist" / "dev"
-        benv = dict(env, OUT_DIR=str(out_dir), GIT_REF=ref if is_tag else sha)
-        args = ["bash", "build.sh"] + ([ref] if is_tag else [])
-        if run_step("Paquete de código (build.sh)", args, logf, path, benv):
-            artifacts += new_files(out_dir, started)
-            if not is_tag:
-                prune_dev(out_dir, cfg["paquetes_commit_a_conservar"])
-        else:
-            problems.append("build.sh falló")
+        has_build_sh = compatible_build_sh(path / "build.sh")
+        has_dmg_sh = (src / "build_dmg.sh").is_file()
+        if not has_build_sh and not has_dmg_sh:
+            problems.append("este commit no tiene build.sh ni build_dmg.sh")
 
-        # 2) App de macOS (solo en tags de apps Briefcase)
+        # 1) Paquete de código
+        if has_build_sh:
+            benv = dict(env, OUT_DIR=str(out_dir), GIT_REF=ref if is_tag else sha)
+            args = [BASH, "build.sh"] + ([ref] if is_tag else [])
+            if run_step("Paquete de código (build.sh)", args, logf, path, benv):
+                artifacts += new_files(out_dir, started)
+                if not is_tag:
+                    prune_dev(out_dir, cfg["paquetes_commit_a_conservar"])
+            else:
+                problems.append("build.sh falló")
+
+        # 2a) .dmg con el build_dmg.sh del proyecto: en los tags y, si no hay build.sh
+        #     (es su única forma de compilar), también en los commits.
+        if has_dmg_sh and (is_tag or not has_build_sh):
+            app_src = Path(tmp) / "app"
+            export_tree(path, sha, app_src)
+            label = ref if is_tag else git(path, "describe", "--tags", "--always", sha).strip()
+            ok = run_step("App de macOS (build_dmg.sh)", [BASH, "build_dmg.sh", label], logf, app_src, env)
+            dmgs = move_dmgs(app_src / "dist", out_dir) if ok else []
+            artifacts += dmgs
+            if not dmgs:
+                problems.append("build_dmg.sh falló" if not ok else "build_dmg.sh no dejó ningún .dmg en dist/")
+            elif not is_tag:
+                prune_files(out_dir, "*.dmg", cfg["paquetes_commit_a_conservar"])
+
+        # 2b) .dmg con otro script del proyecto que parte de un tag ("dmg_script"). Se
+        #     ejecuta en un clon temporal: no toca ni la carpeta ni el git del proyecto.
+        dmg_script = pcfg.get("dmg_script")
+        if is_tag and dmg_script:
+            clone = Path(tmp) / "clon"
+            senv = dict(env, PYTHON=pcfg.get("python") or cfg["python_tests"])
+            cmd = [a.replace("{tag}", ref) for a in shlex.split(dmg_script)]
+            ok = (run_step("Clon temporal", ["git", "clone", "--quiet", "--shared", str(path), str(clone)], logf, tmp, env)
+                  and run_step(f"App de macOS ({cmd[0]})", [BASH, *cmd], logf, clone, senv))
+            dmgs = move_dmgs(clone / "dist", out_dir) if ok else []
+            artifacts += dmgs
+            if not dmgs:
+                problems.append(f"{cmd[0]} falló" if not ok else f"{cmd[0]} no dejó ningún .dmg en dist/")
+
+        # 2c) App de macOS con Briefcase (solo en tags)
         app_dir = pcfg.get("dmg")
-        if is_tag and app_dir is not None:
+        if is_tag and app_dir is not None and not has_dmg_sh and not dmg_script:
             app_src = Path(tmp) / "app"
             export_tree(path, sha, app_src)
             app = app_src / app_dir
@@ -487,14 +558,9 @@ def build(row, cfg):
             ok = run_step("App de macOS (.dmg con Briefcase)",
                           [str(briefcase), "package", "macOS", "--packaging-format", "dmg",
                            "--adhoc-sign", "--no-input"], logf, app, env)
-            dmgs = list((app / "dist").glob("*.dmg")) if ok else []
-            if dmgs:
-                out_dir.mkdir(parents=True, exist_ok=True)
-                for d in dmgs:
-                    target = out_dir / d.name
-                    shutil.move(str(d), target)
-                    artifacts.append(str(target))
-            else:
+            dmgs = move_dmgs(app / "dist", out_dir) if ok else []
+            artifacts += dmgs
+            if not dmgs:
                 problems.append(".dmg falló")
 
         # 3) Tests con informe HTML
@@ -575,11 +641,11 @@ def worker():
 def main():
     parser = argparse.ArgumentParser(description="Demonio de compilación local")
     parser.add_argument("--compilar", nargs="*", metavar="PROYECTO",
-                        help="encola una compilación del commit actual de esos proyectos (sin nombres: todos)")
+                        help="encola el commit actual de esos proyectos (sin nombres: todos), "
+                             "o un tag existente con PROYECTO@TAG")
     args = parser.parse_args()
     if args.compilar is not None:
-        enqueue_manual(args.compilar)
-        return
+        sys.exit(0 if enqueue_manual(args.compilar) else 1)
 
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     handler = RotatingFileHandler(LOG_DIR / "compilador.log", maxBytes=1_000_000, backupCount=3)

@@ -3,6 +3,7 @@
 # proyectos indicados, sin esperar a un commit nuevo.
 # Uso: ./compilar.sh                 -> todos los proyectos vigilados
 #      ./compilar.sh BolsaPy RuneQuest
+#      ./compilar.sh BolsaPy@v1.0   -> genera la versión de un tag que ya existe
 set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PY="$DIR/.venv/bin/python"
