@@ -194,6 +194,7 @@ build.sh
   github_sync.py       Consultas a la API de GitHub
   db.py                Esquema y acceso a SQLite
   static/index.html    La interfaz del dashboard
+  static/favicon*      Icono de la pestaña del navegador (D naranja)
   data/dashboard.db    Base de datos: datos de GitHub y también el historial
                        de compilaciones del demonio (tablas builds,
                        daemon_repos y daemon_refs)
@@ -304,7 +305,7 @@ proyectos. No depende de GitHub: compila en local, en cuanto detecta:
     -> en las apps Briefcase (BikeCompFollowUp, BolsaPy, OrbesApp,
        RuneQuest) genera además <proyecto>/dist/<App>-1.2.0.dmg
 
-  Proyectos con build_dmg.sh en vez de build.sh (GeneticAlgo_v1)
+  Proyectos con build_dmg.sh en vez de build.sh (GeneticAlgo_v1, PyANN)
     -> ejecuta ese script pasándole la versión, sobre una copia del commit
        o del tag, y copia el .dmg que deja en su dist/:
          tag     <proyecto>/dist/<App>-v1.2.0.dmg
